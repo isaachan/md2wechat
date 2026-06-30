@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import sys
@@ -30,44 +31,114 @@ import markdown
 from PIL import Image
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Constants
 # ---------------------------------------------------------------------------
+
+WECHAT_API_BASE = "https://api.weixin.qq.com/cgi-bin"
+
+# Color palette — clean, modern, readable on mobile
+COLOR_TEXT = "#333333"
+COLOR_HEADING = "#1a1a1a"
+COLOR_LINK = "#576b95"
+COLOR_QUOTE_BG = "#f7f7f7"
+COLOR_QUOTE_BORDER = "#dddddd"
+COLOR_CODE_BG = "#fff5f5"
+COLOR_CODE_TEXT = "#c7254e"
+COLOR_PRE_BG = "#2d2d2d"
+COLOR_PRE_TEXT = "#cccccc"
+COLOR_HR = "#dddddd"
+COLOR_TABLE_BORDER = "#e0e0e0"
+COLOR_TABLE_HEAD_BG = "#f2f2f2"
 
 DEFAULT_CONFIG = {
     "app_id": "",
     "app_secret": "",
-    # Optional: cache token here so you don't hit the rate limit between runs
     "token_cache": ".wechat_token_cache.json",
-    # Default article metadata (can be overridden via CLI flags or front-matter)
     "default_author": "",
-    # If true, images larger than 1 MB are automatically resized before upload
     "auto_resize_images": True,
 }
 
-WECHAT_API_BASE = "https://api.weixin.qq.com/cgi-bin"
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+logger = logging.getLogger("md2wechat")
 
 
 # ---------------------------------------------------------------------------
 # Markdown front-matter parser
 # ---------------------------------------------------------------------------
 
-def parse_front_matter(text):
+def parse_front_matter(text: str) -> tuple[dict, str]:
     """Parse simple YAML-like front matter (--- delimited) from Markdown text.
 
     Returns (metadata_dict, body_text).
     Only supports simple key: value lines.
     """
+    if not text.startswith("---"):
+        return {}, text
+
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return {}, text
+
     meta = {}
-    body = text
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) >= 3:
-            for line in parts[1].strip().splitlines():
-                if ":" in line:
-                    key, _, val = line.partition(":")
-                    meta[key.strip()] = val.strip().strip('"').strip("'")
-            body = parts[2].lstrip("\n")
-    return meta, body
+    for line in parts[1].strip().splitlines():
+        if ":" in line:
+            key, _, val = line.partition(":")
+            meta[key.strip()] = val.strip().strip('"').strip("'")
+
+    return meta, parts[2].lstrip("\n")
+
+
+# ---------------------------------------------------------------------------
+# Obsidian image conversion
+# ---------------------------------------------------------------------------
+
+def convert_obsidian_images(text: str) -> str:
+    """Convert Obsidian-style image embeds (![[filename]]) to Markdown img tags.
+
+    Handles:
+      ![[image.png]]          -> ![image.png](image.png)
+      ![[image.png|100]]      -> ![image.png](image.png)  (width stripped)
+      ![[folder/image.jpg]]   -> ![image.jpg](folder/image.jpg)
+    """
+
+    def _replacer(m: re.Match) -> str:
+        filename = m.group(1)
+        if "|" in filename:
+            filename = filename.split("|")[0]
+        alt = filename.split("/")[-1]
+        return f"![{alt}]({filename})"
+
+    return re.sub(r'!\[\[([^\]]+)\]\]', _replacer, text)
+
+
+# ---------------------------------------------------------------------------
+# Text truncation (UTF-8 safe)
+# ---------------------------------------------------------------------------
+
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text so its UTF-8 byte length does not exceed max_bytes.
+
+    Uses binary search to find the longest valid prefix that fits within
+    max_bytes without splitting a multi-byte character.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+
+    # Binary search for the longest valid prefix
+    lo, hi = 0, max_bytes
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        try:
+            encoded[:mid].decode("utf-8")
+            lo = mid
+        except UnicodeDecodeError:
+            hi = mid - 1
+
+    return encoded[:lo].decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -79,26 +150,8 @@ class WeChatStyler:
     with all styles inlined (WeChat strips <style> and class attributes).
     """
 
-    # Color palette — clean, modern, readable on mobile
-    COLOR_TEXT = "#333333"
-    COLOR_HEADING = "#1a1a1a"
-    COLOR_LINK = "#576b95"          # WeChat's signature blue-purple
-    COLOR_QUOTE_BG = "#f7f7f7"
-    COLOR_QUOTE_BORDER = "#dddddd"
-    COLOR_CODE_BG = "#fff5f5"       # light pink for inline code
-    COLOR_CODE_TEXT = "#c7254e"
-    COLOR_PRE_BG = "#2d2d2d"        # dark background for code blocks
-    COLOR_PRE_TEXT = "#cccccc"
-    COLOR_HR = "#dddddd"
-    COLOR_TABLE_BORDER = "#e0e0e0"
-    COLOR_TABLE_HEAD_BG = "#f2f2f2"
-
-    def __init__(self):
-        pass
-
-    def style_html(self, html):
+    def style_html(self, html: str) -> str:
         soup = BeautifulSoup(html, "html.parser")
-
         self._style_headings(soup)
         self._style_paragraphs(soup)
         self._style_links(soup)
@@ -109,201 +162,231 @@ class WeChatStyler:
         self._style_tables(soup)
         self._style_images(soup)
         self._style_hr(soup)
-
         return str(soup).replace("\xa0", "&nbsp;")
 
     # -- individual element stylers ----------------------------------------
 
-    def _set_style(self, tag, style_str):
-        tag["style"] = style_str
-
-    def _style_headings(self, soup):
+    def _style_headings(self, soup: BeautifulSoup) -> None:
         sizes = {"h1": "24px", "h2": "20px", "h3": "18px",
                  "h4": "16px", "h5": "15px", "h6": "14px"}
         for tag_name, size in sizes.items():
             for tag in soup.find_all(tag_name):
-                self._set_style(tag,
+                tag["style"] = (
                     f"margin: 24px 0 12px 0; "
                     f"font-size: {size}; "
                     f"font-weight: bold; "
-                    f"color: {self.COLOR_HEADING}; "
-                    f"line-height: 1.4;")
+                    f"color: {COLOR_HEADING}; "
+                    f"line-height: 1.4;"
+                )
 
-    def _style_paragraphs(self, soup):
+    def _style_paragraphs(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("p"):
-            self._set_style(tag,
+            tag["style"] = (
                 f"margin: 0 0 15px 0; "
                 f"font-size: 15px; "
-                f"color: {self.COLOR_TEXT}; "
+                f"color: {COLOR_TEXT}; "
                 f"line-height: 1.8; "
-                f"letter-spacing: 0.5px;")
+                f"letter-spacing: 0.5px;"
+            )
 
-    def _style_links(self, soup):
+    def _style_links(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("a"):
-            self._set_style(tag,
-                f"color: {self.COLOR_LINK}; "
+            tag["style"] = (
+                f"color: {COLOR_LINK}; "
                 f"text-decoration: none; "
-                f"border-bottom: 1px solid {self.COLOR_LINK};")
+                f"border-bottom: 1px solid {COLOR_LINK};"
+            )
 
-    def _style_bold_italic(self, soup):
+    def _style_bold_italic(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("strong"):
-            self._set_style(tag, "font-weight: bold; color: #1a1a1a;")
+            tag["style"] = "font-weight: bold; color: #1a1a1a;"
         for tag in soup.find_all("em"):
-            self._set_style(tag, "font-style: italic;")
+            tag["style"] = "font-style: italic;"
 
-    def _style_code(self, soup):
-        # Inline code (not inside <pre>)
-        for tag in soup.find_all("code"):
-            if tag.parent and tag.parent.name == "pre":
-                continue
-            self._set_style(tag,
-                f"background-color: {self.COLOR_CODE_BG}; "
-                f"color: {self.COLOR_CODE_TEXT}; "
-                f"padding: 2px 6px; "
-                f"border-radius: 3px; "
-                f"font-size: 13px; "
-                f"font-family: Menlo, Monaco, 'Courier New', monospace;")
+    # -- code blocks ---------------------------------------------------
 
-        # Code blocks — horizontal scroll + preserved indentation
-        #
-        # WeChat constraints:
-        #   - Strips whitespace inside <pre>
-        #   - Strips <span> tags that contain ONLY whitespace
-        #   - Keeps &nbsp; entities, CSS overflow-x, display:inline-block
-        #
-        # Strategy:
-        #   1. \n → <br/> (explicit line breaks survive)
-        #   2. Unwrap whitespace-only <span> (spaces become bare text, not
-        #      stripped by WeChat)
-        #   3. Replace ALL text-node spaces with \xa0 (→ &nbsp; in output)
-        #   4. Inner <section display:inline-block; white-space:nowrap>
-        #      shrinks to fit content → long lines overflow → scroll
-        #   5. Outer <section overflow-x:auto> is the scroll container
-        for tag in list(soup.find_all("pre")):
-            # 1. Serialize & replace newlines
-            raw = str(tag)
-            raw = raw.replace("\n", "<br/>").replace("\r", "")
-            temp = BeautifulSoup(raw, "html.parser")
-            temp_pre = temp.find("pre")
-            if not temp_pre:
-                continue
-            temp_code = temp_pre.find("code")
-            if not temp_code:
-                temp_pre["style"] = (
-                    f"background-color: {self.COLOR_PRE_BG}; "
-                    f"color: {self.COLOR_PRE_TEXT}; "
-                    f"padding: 16px; border-radius: 5px; "
-                    f"overflow-x: auto; margin: 15px 0; "
-                    f"font-size: 13px; line-height: 1.6; "
-                    f"font-family: Menlo, Monaco, 'Courier New', monospace; "
-                    f"white-space: nowrap; ")
-                tag.replace_with(temp_pre)
-                continue
-
-            # 2. Unwrap whitespace-only <span> tags
-            #    WeChat strips these entirely, losing their spaces.
-            #    Unwrapping converts them to bare text nodes.
-            for span in temp_code.find_all("span"):
-                if not span.get_text(strip=True):
-                    span.unwrap()
-
-            # 3. Replace ALL text-node spaces with \xa0
-            #    \xa0 → &nbsp; in final output, survives WeChat
-            for text_node in list(temp_code.find_all(string=True)):
-                text = str(text_node)
-                if " " in text:
-                    text_node.replace_with(
-                        NavigableString(text.replace(" ", "\xa0")))
-
-            # 4. Strip leading/trailing <br/> (from trailing newlines)
-            while (temp_code.contents and
-                   getattr(temp_code.contents[0], "name", None) == "br"):
-                temp_code.contents[0].extract()
-            while (temp_code.contents and
-                   getattr(temp_code.contents[-1], "name", None) == "br"):
-                temp_code.contents[-1].extract()
-
-            # 5. Build inner section — inline-block shrinks to fit content,
-            #    nowrap prevents wrapping, min-width:100% keeps short code
-            #    blocks full-width.  Long lines overflow → parent scrolls.
-            inner_section = soup.new_tag("section")
-            inner_section["style"] = (
-                "display: inline-block; "
-                "white-space: nowrap; "
-                "min-width: 100%; "
-            )
-            for child in list(temp_code.children):
-                inner_section.append(child)
-
-            # Ensure blank lines (consecutive <br/>) have height by
-            # inserting &nbsp; between them
-            children = list(inner_section.children)
-            for i in range(len(children) - 1, 0, -1):
-                cur = children[i]
-                prev = children[i - 1]
-                cur_is_br = getattr(cur, "name", None) == "br"
-                prev_is_br = getattr(prev, "name", None) == "br"
-                if prev_is_br and cur_is_br:
-                    inner_section.insert(i, NavigableString("\xa0"))
-
-            # 6. Build outer scrollable container
-            container = soup.new_tag("section")
-            container["style"] = (
-                f"background-color: {self.COLOR_PRE_BG}; "
-                f"color: {self.COLOR_PRE_TEXT}; "
-                f"padding: 16px; border-radius: 5px; "
-                f"margin: 15px 0; "
-                f"font-size: 13px; line-height: 1.6; "
-                f"font-family: Menlo, Monaco, 'Courier New', monospace; "
-                f"overflow-x: auto; "
-                f"-webkit-overflow-scrolling: touch; "
-            )
-            container.append(inner_section)
-
-            tag.replace_with(container)
-
+    def _style_code(self, soup: BeautifulSoup) -> None:
+        """Style inline code and code blocks for WeChat compatibility."""
+        self._style_inline_code(soup)
+        self._style_code_blocks(soup)
         # Unwrap codehilite wrapper divs (their bg conflicts with our section)
         for div in soup.find_all("div", class_="codehilite"):
             div.unwrap()
 
-    def _style_blockquotes(self, soup):
+    def _style_inline_code(self, soup: BeautifulSoup) -> None:
+        for tag in soup.find_all("code"):
+            if tag.parent and tag.parent.name == "pre":
+                continue
+            tag["style"] = (
+                f"background-color: {COLOR_CODE_BG}; "
+                f"color: {COLOR_CODE_TEXT}; "
+                f"padding: 2px 6px; "
+                f"border-radius: 3px; "
+                f"font-size: 13px; "
+                f"font-family: Menlo, Monaco, 'Courier New', monospace;"
+            )
+
+    def _style_code_blocks(self, soup: BeautifulSoup) -> None:
+        """Convert <pre><code>...</code></pre> to a two-layer <section> structure
+        that supports horizontal scrolling in WeChat.
+
+        WeChat constraints:
+          - Strips whitespace inside <pre>
+          - Strips <span> tags that contain ONLY whitespace
+          - Keeps &nbsp; entities and CSS overflow-x / display:inline-block
+
+        Strategy:
+          1. Serialize <pre> to string, replace \n with <br/>
+          2. Unwrap whitespace-only <span> tags
+          3. Replace ALL text-node spaces with \\xa0 (→ &nbsp; in output)
+          4. Wrap in inner <section display:inline-block; white-space:nowrap>
+          5. Wrap inner section in outer <section overflow-x:auto>
+        """
+        for pre_tag in list(soup.find_all("pre")):
+            result = self._convert_pre_to_scrollable_section(pre_tag, soup)
+            if result:
+                pre_tag.replace_with(result)
+
+    def _convert_pre_to_scrollable_section(
+        self, pre_tag: BeautifulSoup, soup: BeautifulSoup
+    ) -> BeautifulSoup:
+        """Convert a single <pre> tag to the two-layer scrollable section.
+
+        Returns the new container <section>, or None if conversion fails.
+        """
+        # Serialize and replace newlines with <br/>
+        raw = str(pre_tag).replace("\n", "<br/>").replace("\r", "")
+        temp = BeautifulSoup(raw, "html.parser")
+        temp_pre = temp.find("pre")
+        if not temp_pre:
+            return None
+
+        temp_code = temp_pre.find("code")
+        if not temp_code:
+            # No <code> inside <pre> — style <pre> directly (rare case)
+            temp_pre["style"] = self._code_block_container_style()
+            return temp_pre
+
+        # Unwrap whitespace-only <span> tags (WeChat strips them)
+        for span in temp_code.find_all("span"):
+            if not span.get_text(strip=True):
+                span.unwrap()
+
+        # Replace ALL text-node spaces with \xa0 (survives WeChat as &nbsp;)
+        for text_node in list(temp_code.find_all(string=True)):
+            text = str(text_node)
+            if " " in text:
+                text_node.replace_with(NavigableString(text.replace(" ", "\xa0")))
+
+        # Strip leading/trailing <br/> (from trailing newlines in the code)
+        self._strip_edge_brs(temp_code)
+
+        # Build inner section (inline-block, nowrap)
+        inner = self._build_inner_section(temp_code)
+
+        # Ensure blank lines (consecutive <br/>) have visible height
+        self._fix_blank_lines(inner)
+
+        # Build outer scrollable container
+        container = soup.new_tag("section")
+        container["style"] = self._code_block_container_style()
+        container.append(inner)
+
+        return container
+
+    def _strip_edge_brs(self, tag: BeautifulSoup) -> None:
+        """Remove leading and trailing <br/> tags from a tag's contents."""
+        while tag.contents and getattr(tag.contents[0], "name", None) == "br":
+            tag.contents[0].extract()
+        while tag.contents and getattr(tag.contents[-1], "name", None) == "br":
+            tag.contents[-1].extract()
+
+    def _build_inner_section(self, code_tag: BeautifulSoup) -> BeautifulSoup:
+        """Build the inner <section> that holds the code content.
+
+        display:inline-block makes it shrink to fit the longest line.
+        white-space:nowrap prevents wrapping.
+        min-width:100% keeps short code blocks full-width.
+        """
+        inner = BeautifulSoup("", "html.parser").new_tag("section")
+        inner["style"] = (
+            "display: inline-block; "
+            "white-space: nowrap; "
+            "min-width: 100%; "
+        )
+        for child in list(code_tag.children):
+            inner.append(child)
+        return inner
+
+    def _fix_blank_lines(self, inner: BeautifulSoup) -> None:
+        """Insert \\xa0 between consecutive <br/> tags so blank lines have height."""
+        children = list(inner.children)
+        for i in range(len(children) - 1, 0, -1):
+            cur_is_br = getattr(children[i], "name", None) == "br"
+            prev_is_br = getattr(children[i - 1], "name", None) == "br"
+            if prev_is_br and cur_is_br:
+                inner.insert(i, NavigableString("\xa0"))
+
+    def _code_block_container_style(self) -> str:
+        return (
+            f"background-color: {COLOR_PRE_BG}; "
+            f"color: {COLOR_PRE_TEXT}; "
+            f"padding: 16px; border-radius: 5px; "
+            f"margin: 15px 0; "
+            f"font-size: 13px; line-height: 1.6; "
+            f"font-family: Menlo, Monaco, 'Courier New', monospace; "
+            f"overflow-x: auto; "
+            f"-webkit-overflow-scrolling: touch; "
+        )
+
+    # -- blockquotes ---------------------------------------------------
+
+    def _style_blockquotes(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("blockquote"):
-            self._set_style(tag,
+            tag["style"] = (
                 f"margin: 15px 0; "
                 f"padding: 12px 16px; "
-                f"background-color: {self.COLOR_QUOTE_BG}; "
-                f"border-left: 3px solid {self.COLOR_QUOTE_BORDER}; "
+                f"background-color: {COLOR_QUOTE_BG}; "
+                f"border-left: 3px solid {COLOR_QUOTE_BORDER}; "
                 f"color: #888; "
                 f"font-size: 14px; "
-                f"line-height: 1.7;")
-            # Style paragraphs inside
-            for p in tag.find_all("p"):
-                p["style"] = (
-                    f"margin: 0 0 8px 0; "
-                    f"font-size: 14px; "
-                    f"color: #666; "
-                    f"line-height: 1.7;")
-                if p == tag.find_all("p")[-1]:
+                f"line-height: 1.7;"
+            )
+            ps = tag.find_all("p")
+            for i, p in enumerate(ps):
+                if i == len(ps) - 1:
                     p["style"] = (
                         f"margin: 0; "
                         f"font-size: 14px; "
                         f"color: #666; "
-                        f"line-height: 1.7;")
+                        f"line-height: 1.7;"
+                    )
+                else:
+                    p["style"] = (
+                        f"margin: 0 0 8px 0; "
+                        f"font-size: 14px; "
+                        f"color: #666; "
+                        f"line-height: 1.7;"
+                    )
 
-    def _style_lists(self, soup):
-        # WeChat's renderer mangles BOTH <ul> and <ol> — it inserts phantom
-        # empty items between real <li> elements.
-        # Solution: convert every list into a <section> of manual <p> tags.
-        # Ordered lists get "1. " / "2. " numbering; unordered get "• ".
-        P_COMMON_STYLE = (
+    # -- lists ---------------------------------------------------------
+
+    def _style_lists(self, soup: BeautifulSoup) -> None:
+        """Convert <ul>/<ol> to <section> of <p> tags.
+
+        WeChat's renderer inserts phantom empty items between real <li> elements.
+        Manual <p> tags with bullet/number prefixes are the workaround.
+        """
+        p_style_common = (
             f"margin: 0 0 6px 0; "
             f"padding-left: 24px; "
             f"font-size: 15px; "
-            f"color: {self.COLOR_TEXT}; "
+            f"color: {COLOR_TEXT}; "
             f"line-height: 1.8; "
             f"letter-spacing: 0.5px; "
             f"text-indent: -24px; "
         )
+        prefix_style = "font-weight: bold; color: #1a1a1a; margin-right: 8px;"
 
         for list_tag in list(soup.find_all(["ol", "ul"])):
             container = soup.new_tag("section")
@@ -312,116 +395,86 @@ class WeChatStyler:
 
             for idx, li in enumerate(list_tag.find_all("li"), 1):
                 p = soup.new_tag("p")
-                p["style"] = P_COMMON_STYLE
+                p["style"] = p_style_common
 
-                # Build the bullet or number prefix
                 prefix = soup.new_tag("strong")
-                prefix["style"] = "font-weight: bold; color: #1a1a1a; margin-right: 8px;"
-                if is_ordered:
-                    prefix.string = f"{idx}. "
-                else:
-                    prefix.string = "• "
+                prefix["style"] = prefix_style
+                prefix.string = f"{idx}. " if is_ordered else "• "
                 p.append(prefix)
 
-                # Move all children from <li> into the new <p>
                 for child in list(li.children):
                     p.append(child.extract())
                 container.append(p)
 
             list_tag.replace_with(container)
 
-    def _style_tables(self, soup):
+    # -- tables, images, hr -------------------------------------------
+
+    def _style_tables(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("table"):
-            self._set_style(tag,
+            tag["style"] = (
                 f"width: 100%; "
                 f"border-collapse: collapse; "
                 f"margin: 15px 0; "
-                f"font-size: 14px;")
+                f"font-size: 14px;"
+            )
             for th in tag.find_all("th"):
                 th["style"] = (
-                    f"border: 1px solid {self.COLOR_TABLE_BORDER}; "
+                    f"border: 1px solid {COLOR_TABLE_BORDER}; "
                     f"padding: 8px 12px; "
-                    f"background-color: {self.COLOR_TABLE_HEAD_BG}; "
+                    f"background-color: {COLOR_TABLE_HEAD_BG}; "
                     f"font-weight: bold; "
-                    f"text-align: left;")
+                    f"text-align: left;"
+                )
             for td in tag.find_all("td"):
                 td["style"] = (
-                    f"border: 1px solid {self.COLOR_TABLE_BORDER}; "
+                    f"border: 1px solid {COLOR_TABLE_BORDER}; "
                     f"padding: 8px 12px; "
-                    f"text-align: left;")
+                    f"text-align: left;"
+                )
 
-    def _style_images(self, soup):
+    def _style_images(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("img"):
-            self._set_style(tag,
+            tag["style"] = (
                 "max-width: 100%; "
                 "height: auto; "
                 "display: block; "
                 "margin: 15px auto; "
-                "border-radius: 4px;")
+                "border-radius: 4px;"
+            )
 
-    def _style_hr(self, soup):
+    def _style_hr(self, soup: BeautifulSoup) -> None:
         for tag in soup.find_all("hr"):
-            self._set_style(tag,
+            tag["style"] = (
                 f"border: none; "
-                f"border-top: 1px solid {self.COLOR_HR}; "
-                f"margin: 20px 0;")
+                f"border-top: 1px solid {COLOR_HR}; "
+                f"margin: 20px 0;"
+            )
 
 
-def convert_obsidian_images(text):
-    """Convert Obsidian-style image embeds (![[filename]]) to Markdown img tags.
+def markdown_to_wechat_html(md_text: str) -> tuple[dict, str]:
+    """Convert Markdown text to WeChat-compatible styled HTML.
 
-    Handles:
-      ![[image.png]]          -> ![image.png](image.png)
-      ![[image.png|100]]      -> ![image.png](image.png)  (width stripped)
-      ![[folder/image.jpg]]   -> ![image.jpg](folder/image.jpg)
+    Returns (front_matter_dict, styled_html_string).
     """
-    def _replacer(m):
-        filename = m.group(1)
-        # Strip Obsidian size suffix: "image.png|100" -> "image.png"
-        if "|" in filename:
-            filename = filename.split("|")[0]
-        alt = filename.split("/")[-1]  # just the basename as alt text
-        return f"![{alt}]({filename})"
-
-    return re.sub(r'!\[\[([^\]]+)\]\]', _replacer, text)
-
-
-
-def truncate_utf8(text, max_bytes):
-    """Truncate text so its UTF-8 byte length does not exceed max_bytes,
-    taking care not to split a multi-byte character in the middle."""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    # Walk backwards from max_bytes to find a valid cut point
-    truncated = encoded[:max_bytes]
-    return truncated.decode("utf-8", errors="ignore").rstrip()
-
-
-def markdown_to_wechat_html(md_text):
-    """Convert Markdown text to WeChat-compatible styled HTML."""
     meta, body = parse_front_matter(md_text)
-
-    # Pre-process: convert Obsidian ![[...]] embeds to standard markdown images
     body = convert_obsidian_images(body)
 
     md = markdown.Markdown(extensions=[
-        "extra",        # tables, fenced_code, abbreviations, etc.
-        "codehilite",   # code highlighting (we override with inline styles)
-        "toc",          # table of contents (not used but harmless)
-        "sane_lists",   # better list handling
-        "nl2br",        # newline to <br>
+        "extra",
+        "codehilite",
+        "toc",
+        "sane_lists",
+        "nl2br",
     ], extension_configs={
         "codehilite": {
-            "noclasses": True,      # inline styles instead of CSS classes
+            "noclasses": True,
             "pygments_style": "monokai",
         }
     })
 
     html = md.convert(body)
-    styler = WeChatStyler()
-    styled_html = styler.style_html(html)
-
+    styled_html = WeChatStyler().style_html(html)
     return meta, styled_html
 
 
@@ -429,13 +482,13 @@ def markdown_to_wechat_html(md_text):
 # Image extraction & processing
 # ---------------------------------------------------------------------------
 
-def extract_images(html):
+def extract_images(html: str) -> list[str]:
     """Return list of image src values from HTML."""
     soup = BeautifulSoup(html, "html.parser")
     return [img.get("src", "") for img in soup.find_all("img") if img.get("src")]
 
 
-def download_image(url, timeout=30):
+def download_image(url: str, timeout: int = 30) -> tuple[bytes, str]:
     """Download image from URL, return (bytes, content_type)."""
     resp = requests.get(url, timeout=timeout, headers={
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
@@ -444,26 +497,27 @@ def download_image(url, timeout=30):
     return resp.content, resp.headers.get("Content-Type", "image/jpeg")
 
 
-def load_local_image(path):
+def load_local_image(path: str) -> bytes:
     """Load image from local file path, return bytes."""
     with open(path, "rb") as f:
         return f.read()
 
 
-def resize_image_if_needed(image_bytes, max_size_bytes=1024 * 1024):
+def resize_image_if_needed(
+    image_bytes: bytes, max_size_bytes: int = 1024 * 1024
+) -> bytes:
     """If image is larger than max_size_bytes, resize/compress it.
+
     Uses PIL to re-encode at lower quality until under the limit.
-    Returns bytes (jpg or png)."""
+    Returns bytes (JPEG format).
+    """
     if len(image_bytes) <= max_size_bytes:
         return image_bytes
 
     img = Image.open(io.BytesIO(image_bytes))
-
-    # Convert RGBA to RGB for JPEG
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
 
-    # Try progressively lower quality
     for quality in [85, 75, 65, 50, 35]:
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -471,7 +525,7 @@ def resize_image_if_needed(image_bytes, max_size_bytes=1024 * 1024):
         if len(data) <= max_size_bytes:
             return data
 
-    # If still too large, resize
+    # Still too large — shrink dimensions
     while True:
         w, h = img.size
         img = img.resize((w // 2, h // 2), Image.LANCZOS)
@@ -482,17 +536,11 @@ def resize_image_if_needed(image_bytes, max_size_bytes=1024 * 1024):
             return data
 
 
-def get_image_format(image_bytes):
-    """Detect image format from bytes, return file extension."""
+def get_image_format(image_bytes: bytes) -> str:
+    """Detect image format from bytes, return file extension (without dot)."""
     img = Image.open(io.BytesIO(image_bytes))
     fmt = (img.format or "JPEG").upper()
-    if fmt == "JPEG":
-        return "jpg"
-    if fmt == "PNG":
-        return "png"
-    if fmt == "GIF":
-        return "gif"
-    return "jpg"
+    return {"JPEG": "jpg", "PNG": "png", "GIF": "gif"}.get(fmt, "jpg")
 
 
 # ---------------------------------------------------------------------------
@@ -502,22 +550,22 @@ def get_image_format(image_bytes):
 class WeChatClient:
     """Thin wrapper around WeChat Official Account APIs."""
 
-    def __init__(self, app_id, app_secret, token_cache_path=None):
+    def __init__(
+        self, app_id: str, app_secret: str, token_cache_path: str | None = None
+    ) -> None:
         self.app_id = app_id
         self.app_secret = app_secret
         self.token_cache_path = token_cache_path
-        self._token = None
-        self._token_expires = 0
+        self._token: str | None = None
+        self._token_expires: float = 0
 
-    # -- access token -------------------------------------------------------
+    # -- access token -------------------------------------------------
 
-    def get_access_token(self):
-        """Get access_token, using cache if available and not expired."""
-        # Try cache
+    def get_access_token(self) -> str:
+        """Get access_token, using in-memory and file cache if available."""
         if self._token and time.time() < self._token_expires - 300:
             return self._token
 
-        # Try cached file
         if self.token_cache_path and os.path.exists(self.token_cache_path):
             try:
                 with open(self.token_cache_path) as f:
@@ -529,7 +577,6 @@ class WeChatClient:
             except (json.JSONDecodeError, KeyError):
                 pass
 
-        # Fetch new token using stable_token endpoint
         resp = requests.post(
             f"{WECHAT_API_BASE}/stable_token",
             json={
@@ -550,7 +597,6 @@ class WeChatClient:
         self._token = data["access_token"]
         self._token_expires = time.time() + data.get("expires_in", 7200)
 
-        # Cache to file
         if self.token_cache_path:
             with open(self.token_cache_path, "w") as f:
                 json.dump({
@@ -560,21 +606,19 @@ class WeChatClient:
 
         return self._token
 
-    # -- image upload -------------------------------------------------------
+    # -- image upload -------------------------------------------------
 
-    def upload_content_image(self, image_bytes):
+    def upload_content_image(self, image_bytes: bytes) -> str:
         """Upload image for use inside article content.
-        Returns a WeChat URL that can be used in <img src>.
 
         API: POST /cgi-bin/media/uploadimg
         Limit: jpg/png only, <1MB
+        Returns WeChat URL for <img src>.
         """
         token = self.get_access_token()
         image_bytes = resize_image_if_needed(image_bytes)
         ext = get_image_format(image_bytes)
-        filename = f"image.{ext}"
-
-        files = {"media": (filename, image_bytes, f"image/{ext}")}
+        files = {"media": (f"image.{ext}", image_bytes, f"image/{ext}")}
         resp = requests.post(
             f"{WECHAT_API_BASE}/media/uploadimg?access_token={token}",
             files=files,
@@ -589,18 +633,16 @@ class WeChatClient:
             )
         return data["url"]
 
-    def upload_permanent_material(self, image_bytes):
+    def upload_permanent_material(self, image_bytes: bytes) -> tuple[str, str]:
         """Upload image as permanent material (for cover/thumbnail).
-        Returns (media_id, url).
 
         API: POST /cgi-bin/material/add_material?type=image
         Limit: bmp/png/jpeg/jpg/gif, <10MB
+        Returns (media_id, url).
         """
         token = self.get_access_token()
         ext = get_image_format(image_bytes)
-        filename = f"cover.{ext}"
-
-        files = {"media": (filename, image_bytes, f"image/{ext}")}
+        files = {"media": (f"cover.{ext}", image_bytes, f"image/{ext}")}
         resp = requests.post(
             f"{WECHAT_API_BASE}/material/add_material"
             f"?access_token={token}&type=image",
@@ -616,17 +658,10 @@ class WeChatClient:
             )
         return data["media_id"], data.get("url", "")
 
-    # -- draft management ---------------------------------------------------
+    # -- draft management ----------------------------------------------
 
-    def add_draft(self, article):
-        """Create a draft in the WeChat draft box.
-
-        article: dict with keys:
-            title, content (HTML), thumb_media_id, author, digest,
-            content_source_url, need_open_comment
-
-        Returns media_id of the draft.
-        """
+    def add_draft(self, article: dict) -> str:
+        """Create a draft in the WeChat draft box. Returns media_id."""
         token = self.get_access_token()
         payload = {
             "articles": [{
@@ -657,14 +692,10 @@ class WeChatClient:
             )
         return data["media_id"]
 
-    # -- publishing ---------------------------------------------------------
+    # -- publishing ---------------------------------------------------
 
-    def publish(self, media_id):
-        """Submit a draft for publishing.
-
-        Returns publish_id (task ID, not final success).
-        The actual publish result is pushed via webhook or can be polled.
-        """
+    def publish(self, media_id: str) -> str:
+        """Submit a draft for publishing. Returns publish_id (async task ID)."""
         token = self.get_access_token()
         resp = requests.post(
             f"{WECHAT_API_BASE}/freepublish/submit?access_token={token}",
@@ -680,7 +711,7 @@ class WeChatClient:
             )
         return data.get("publish_id", "")
 
-    def get_publish_status(self, publish_id):
+    def get_publish_status(self, publish_id: str) -> dict:
         """Check the status of a publish task."""
         token = self.get_access_token()
         resp = requests.post(
@@ -695,55 +726,52 @@ class WeChatClient:
 # Image upload orchestration
 # ---------------------------------------------------------------------------
 
-def process_and_upload_images(html, client, base_dir, auto_resize=True):
-    """Find all <img> in HTML, upload to WeChat, replace src.
+def process_and_upload_images(
+    html: str, client: WeChatClient, base_dir: str, auto_resize: bool = True
+) -> str:
+    """Find all <img> in HTML, upload to WeChat, replace src with WeChat URLs.
 
-    - Local images (relative path or /path) are loaded from disk.
+    - Local images (relative path or absolute) are loaded from disk.
     - Remote images (http/https) are downloaded.
-    - Images are resized if >1MB and auto_resize is True.
+    - Already-uploaded images (mmbiz.qpic.cn) are skipped.
+    - Same src is uploaded only once (dedup via cache).
 
     Returns updated HTML with WeChat URLs.
     """
     soup = BeautifulSoup(html, "html.parser")
-    uploaded_cache = {}  # src -> wechat_url (dedup)
+    uploaded_cache: dict[str, str] = {}
 
     for img in soup.find_all("img"):
         src = img.get("src", "")
-        if not src:
+        if not src or "mmbiz.qpic.cn" in src:
             continue
 
-        # Already a WeChat URL? Skip.
-        if "mmbiz.qpic.cn" in src:
-            continue
-
-        # Dedup: if we already uploaded this src, reuse the URL
         if src in uploaded_cache:
             img["src"] = uploaded_cache[src]
             continue
 
         try:
             if src.startswith(("http://", "https://")):
-                print(f"  [image] Downloading remote: {src[:60]}...")
+                logger.info("Downloading remote image: %s...", src[:60])
                 image_bytes, _ = download_image(src)
             else:
-                # Local file
-                local_path = os.path.join(base_dir, src) if not os.path.isabs(src) else src
+                local_path = src if os.path.isabs(src) else os.path.join(base_dir, src)
                 if not os.path.exists(local_path):
-                    print(f"  [image] WARNING: file not found, skipping: {src}")
+                    logger.warning("Image file not found, skipping: %s", src)
                     continue
-                print(f"  [image] Loading local: {src}")
+                logger.info("Loading local image: %s", src)
                 image_bytes = load_local_image(local_path)
 
             if auto_resize:
                 image_bytes = resize_image_if_needed(image_bytes)
 
             wechat_url = client.upload_content_image(image_bytes)
-            print(f"  [image] Uploaded -> {wechat_url[:60]}...")
+            logger.info("Uploaded image -> %s...", wechat_url[:60])
             img["src"] = wechat_url
             uploaded_cache[src] = wechat_url
 
         except Exception as e:
-            print(f"  [image] ERROR uploading {src[:60]}: {e}")
+            logger.error("Failed to upload image %s: %s", src[:60], e)
 
     return str(soup)
 
@@ -791,28 +819,25 @@ PREVIEW_TEMPLATE = """<!DOCTYPE html>
 </html>"""
 
 
-def generate_preview_html(title, content_html):
+def generate_preview_html(title: str, content_html: str) -> str:
     return PREVIEW_TEMPLATE.format(title=title, content=content_html)
 
 
 # ---------------------------------------------------------------------------
-# Main orchestration
+# Main orchestration helpers
 # ---------------------------------------------------------------------------
 
-def load_config(config_path):
+def load_config(config_path: str | None) -> dict:
     """Load config from JSON file, merge with defaults."""
     config = dict(DEFAULT_CONFIG)
     if config_path and os.path.exists(config_path):
         with open(config_path) as f:
             config.update(json.load(f))
-    elif os.path.exists("config.json"):
-        with open("config.json") as f:
-            config.update(json.load(f))
     return config
 
 
-def derive_title_from_markdown(md_text):
-    """Extract title from first H1 in markdown, or first non-empty line."""
+def derive_title_from_markdown(md_text: str) -> str:
+    """Extract title from front matter, first H1, or first non-empty line."""
     meta, body = parse_front_matter(md_text)
     if "title" in meta:
         return meta["title"]
@@ -825,11 +850,10 @@ def derive_title_from_markdown(md_text):
     return "Untitled"
 
 
-def derive_digest_from_html(html, max_bytes=54):
-    """Extract text from HTML as digest, truncating to max_bytes UTF-8 bytes.
+def derive_digest_from_html(html: str, max_bytes: int = 54) -> str:
+    """Extract plain text from HTML as digest, truncated to max_bytes UTF-8.
 
-    WeChat digest limit is 64 bytes. We use 54 to leave headroom for the
-    trailing '...' and any multi-byte cut (which can overshoot by ~6 bytes).
+    WeChat digest limit is 64 bytes. Using 54 to leave headroom.
     """
     soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(separator=" ", strip=True)
@@ -837,39 +861,80 @@ def derive_digest_from_html(html, max_bytes=54):
     return truncate_utf8(text, max_bytes)
 
 
-def cmd_preview(args):
-    """Generate local HTML preview."""
+def _resolve_cover(
+    html: str, args, meta: dict, base_dir: str, client: WeChatClient
+) -> str:
+    """Resolve cover image and return thumb_media_id.
+
+    Priority:
+    1. --cover CLI arg
+    2. cover field in front matter
+    3. First image in content (download + re-upload as permanent material)
+    """
+    cover_path = args.cover or meta.get("cover")
+
+    if cover_path:
+        if not os.path.isabs(cover_path):
+            cover_path = os.path.join(base_dir, cover_path)
+        cover_bytes = load_local_image(cover_path)
+        cover_bytes = resize_image_if_needed(cover_bytes, 10 * 1024 * 1024)
+        thumb_media_id, _ = client.upload_permanent_material(cover_bytes)
+        logger.info("Cover media_id: %s", thumb_media_id)
+        return thumb_media_id
+
+    # No cover specified — try first content image (uses uploaded WeChat URLs)
+    logger.warning("No cover image specified. Using first content image as cover.")
+    soup = BeautifulSoup(html, "html.parser")
+    first_img = soup.find("img")
+    if first_img and first_img.get("src"):
+        try:
+            img_bytes, _ = download_image(first_img["src"])
+            thumb_media_id, _ = client.upload_permanent_material(img_bytes)
+            logger.info("Cover (from content) media_id: %s", thumb_media_id)
+            return thumb_media_id
+        except Exception as e:
+            logger.error("Could not use content image as cover: %s", e)
+
+    logger.error(
+        "No images found in content and no cover specified. "
+        "Please provide --cover <image.jpg>"
+    )
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# CLI commands
+# ---------------------------------------------------------------------------
+
+def cmd_preview(args: argparse.Namespace) -> str:
+    """Generate local HTML preview, return output path."""
     md_path = args.article
     with open(md_path, "r", encoding="utf-8") as f:
         md_text = f.read()
 
-    title = args.title or derive_title_from_markdown(md_text)
     meta, html = markdown_to_wechat_html(md_text)
-
-    if args.title:
-        title = args.title
-    elif "title" in meta:
-        title = meta["title"]
+    title = args.title or meta.get("title") or derive_title_from_markdown(md_text)
 
     preview = generate_preview_html(title, html)
-
     output_path = args.output or md_path.rsplit(".", 1)[0] + "_preview.html"
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(preview)
 
-    print(f"\nPreview saved to: {output_path}")
-    print(f"Title: {title}")
+    logger.info("Preview saved to: %s", output_path)
+    logger.info("Title: %s", title)
     return output_path
 
 
-def cmd_draft(args, publish=False):
-    """Create draft (and optionally publish) via WeChat API."""
+def cmd_draft(args: argparse.Namespace, publish: bool = False) -> str:
+    """Create draft (and optionally publish) via WeChat API. Returns media_id."""
     config = load_config(args.config)
 
     if not config["app_id"] or not config["app_secret"]:
-        print("ERROR: app_id and app_secret are required.")
-        print("Create config.json with:")
-        print(json.dumps({"app_id": "YOUR_APPID", "app_secret": "YOUR_SECRET"}, indent=2))
+        logger.error(
+            "app_id and app_secret are required. "
+            "Create config.json with: %s",
+            json.dumps({"app_id": "YOUR_APPID", "app_secret": "YOUR_SECRET"}, indent=2)
+        )
         sys.exit(1)
 
     md_path = args.article
@@ -877,65 +942,42 @@ def cmd_draft(args, publish=False):
     with open(md_path, "r", encoding="utf-8") as f:
         md_text = f.read()
 
-    # Parse markdown
     meta, html = markdown_to_wechat_html(md_text)
 
-    # Determine article metadata
+    # Build article metadata
     title = args.title or meta.get("title") or derive_title_from_markdown(md_text)
     title = title.strip()
-    if len(title.encode("utf-8")) > 64:
-        print(f"  ⚠️  Warning: title is {len(title.encode('utf-8'))} bytes (limit: 64) — API may reject it.")
+    title_bytes = len(title.encode("utf-8"))
+    if title_bytes > 64:
+        logger.warning(
+            "Title is %d bytes (limit: 64) — API may reject it.", title_bytes
+        )
     author = args.author or meta.get("author") or config.get("default_author", "")
     digest = meta.get("digest") or derive_digest_from_html(html)
 
-    print(f"Title:  {title} ({len(title.encode('utf-8'))} bytes)")
-    print(f"Author: {author}")
-    print(f"Digest: {digest[:50]}...")
+    logger.info("Title:  %s (%d bytes)", title, title_bytes)
+    logger.info("Author: %s", author)
+    logger.info("Digest: %s...", digest[:50])
 
-    # Initialize WeChat client
-    token_cache = config.get("token_cache", ".wechat_token_cache.json")
-    client = WeChatClient(config["app_id"], config["app_secret"], token_cache)
+    # Initialize client
+    client = WeChatClient(
+        config["app_id"], config["app_secret"],
+        config.get("token_cache", ".wechat_token_cache.json")
+    )
 
     # Step 1: Get access token
     print("\n[1/4] Getting access token...")
     token = client.get_access_token()
     print(f"  Token: {token[:20]}... (expires in ~2h)")
 
-    # Step 2: Upload images in content
+    # Step 2: Upload content images
     print("\n[2/4] Uploading content images...")
     auto_resize = config.get("auto_resize_images", True)
     html = process_and_upload_images(html, client, base_dir, auto_resize)
 
-    # Step 3: Upload cover image and create draft
+    # Step 3: Upload cover & create draft
     print("\n[3/4] Uploading cover image & creating draft...")
-    cover_path = args.cover or meta.get("cover")
-    if cover_path:
-        if not os.path.isabs(cover_path):
-            cover_path = os.path.join(base_dir, cover_path)
-        cover_bytes = load_local_image(cover_path)
-        # Cover can be larger (up to 10MB for permanent material)
-        # but we still resize if needed for safety
-        cover_bytes = resize_image_if_needed(cover_bytes, 10 * 1024 * 1024)
-        thumb_media_id, _ = client.upload_permanent_material(cover_bytes)
-        print(f"  Cover media_id: {thumb_media_id}")
-    else:
-        print("  WARNING: No cover image specified. Using first content image as cover.")
-        # Try to use first uploaded image
-        soup = BeautifulSoup(html, "html.parser")
-        first_img = soup.find("img")
-        if first_img and first_img.get("src"):
-            # Download the WeChat URL image and re-upload as permanent material
-            try:
-                img_bytes, _ = download_image(first_img["src"])
-                thumb_media_id, _ = client.upload_permanent_material(img_bytes)
-                print(f"  Cover (from content) media_id: {thumb_media_id}")
-            except Exception as e:
-                print(f"  ERROR: Could not use content image as cover: {e}")
-                print("  Please provide --cover <image.jpg>")
-                sys.exit(1)
-        else:
-            print("  ERROR: No images found in content. Please provide --cover <image.jpg>")
-            sys.exit(1)
+    thumb_media_id = _resolve_cover(html, args, meta, base_dir, client)
 
     article = {
         "title": title,
@@ -949,15 +991,15 @@ def cmd_draft(args, publish=False):
 
     draft_media_id = client.add_draft(article)
     print(f"  Draft created! media_id: {draft_media_id}")
-    print(f"\n  >> Check your draft box at: https://mp.weixin.qq.com")
-    print(f"     草稿箱 -> 找到草稿 -> 可以编辑/预览/发布")
+    print("\n  >> Check your draft box at: https://mp.weixin.qq.com")
+    print("     草稿箱 -> 找到草稿 -> 可以编辑/预览/发布")
 
     # Step 4: Publish (optional)
     if publish:
         print("\n[4/4] Submitting for publish...")
         publish_id = client.publish(draft_media_id)
         print(f"  Publish submitted! publish_id: {publish_id}")
-        print(f"  (Publishing is async — check status in your WeChat admin panel)")
+        print("  (Publishing is async — check status in your WeChat admin panel)")
     else:
         print("\n[4/4] Skipped publish (draft only). Use 'publish' command to publish.")
 
@@ -965,10 +1007,24 @@ def cmd_draft(args, publish=False):
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# CLI setup
 # ---------------------------------------------------------------------------
 
-def main():
+def _add_common_draft_args(parser: argparse.ArgumentParser) -> None:
+    """Add arguments shared by 'draft' and 'publish' subcommands."""
+    parser.add_argument("article", help="Path to Markdown file")
+    parser.add_argument("--config", help="Path to config.json (default: ./config.json)")
+    parser.add_argument("--cover", help="Path to cover image")
+    parser.add_argument("--author", help="Override author name")
+    parser.add_argument("--title", help="Override article title")
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(message)s",
+    )
+
     parser = argparse.ArgumentParser(
         prog="md2wechat",
         description="Convert Markdown to WeChat Official Account articles.",
@@ -996,19 +1052,11 @@ Examples:
 
     # draft
     p_draft = subparsers.add_parser("draft", help="Create draft in WeChat draft box")
-    p_draft.add_argument("article", help="Path to Markdown file")
-    p_draft.add_argument("--config", help="Path to config.json (default: ./config.json)")
-    p_draft.add_argument("--cover", help="Path to cover image")
-    p_draft.add_argument("--author", help="Override author name")
-    p_draft.add_argument("--title", help="Override article title")
+    _add_common_draft_args(p_draft)
 
     # publish
     p_publish = subparsers.add_parser("publish", help="Create draft AND publish")
-    p_publish.add_argument("article", help="Path to Markdown file")
-    p_publish.add_argument("--config", help="Path to config.json (default: ./config.json)")
-    p_publish.add_argument("--cover", help="Path to cover image")
-    p_publish.add_argument("--author", help="Override author name")
-    p_publish.add_argument("--title", help="Override article title")
+    _add_common_draft_args(p_publish)
 
     args = parser.parse_args()
 
