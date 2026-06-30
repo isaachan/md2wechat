@@ -23,6 +23,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
 import requests
@@ -551,12 +552,12 @@ class WeChatClient:
     """Thin wrapper around WeChat Official Account APIs."""
 
     def __init__(
-        self, app_id: str, app_secret: str, token_cache_path: str | None = None
+        self, app_id: str, app_secret: str, token_cache_path: Optional[str] = None
     ) -> None:
         self.app_id = app_id
         self.app_secret = app_secret
         self.token_cache_path = token_cache_path
-        self._token: str | None = None
+        self._token: Optional[str] = None
         self._token_expires: float = 0
 
     # -- access token -------------------------------------------------
@@ -827,7 +828,7 @@ def generate_preview_html(title: str, content_html: str) -> str:
 # Main orchestration helpers
 # ---------------------------------------------------------------------------
 
-def load_config(config_path: str | None) -> dict:
+def load_config(config_path: Optional[str]) -> dict:
     """Load config from JSON file, merge with defaults."""
     config = dict(DEFAULT_CONFIG)
     if config_path and os.path.exists(config_path):
