@@ -544,6 +544,14 @@ def get_image_format(image_bytes: bytes) -> str:
     return {"JPEG": "jpg", "PNG": "png", "GIF": "gif"}.get(fmt, "jpg")
 
 
+def get_image_metadata(image_bytes: bytes) -> tuple[str, int, int]:
+    """Return (format, width, height) for image bytes."""
+    img = Image.open(io.BytesIO(image_bytes))
+    fmt = (img.format or "JPEG").upper()
+    width, height = img.size
+    return fmt, width, height
+
+
 # ---------------------------------------------------------------------------
 # WeChat API Client
 # ---------------------------------------------------------------------------
@@ -768,7 +776,14 @@ def process_and_upload_images(
 
             wechat_url = client.upload_content_image(image_bytes)
             logger.info("Uploaded image -> %s...", wechat_url[:60])
-            img["src"] = wechat_url
+            image_format, width, height = get_image_metadata(image_bytes)
+            secure_url = wechat_url.replace("http://", "https://", 1)
+            img["src"] = secure_url
+            img["data-src"] = secure_url
+            img["data-type"] = image_format.lower()
+            img["data-w"] = str(width)
+            if width > 0:
+                img["data-ratio"] = f"{height / width:.6f}".rstrip("0").rstrip(".")
             uploaded_cache[src] = wechat_url
 
         except Exception as e:
