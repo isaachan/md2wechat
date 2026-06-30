@@ -1,0 +1,7 @@
+{
+  "app_id": "YOUR_APPID_HERE",
+  "app_secret": "YOUR_APP_SECRET_HERE",
+  "token_cache": ".wechat_token_cache.json",
+  "default_author": "",
+  "auto_resize_images": true
+}

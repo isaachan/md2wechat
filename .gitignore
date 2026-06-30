@@ -1,0 +1,6 @@
+__pycache__
+venv
+.DS_Store
+.workbuddy/
+.wechat_token_cache.json
+config.json
