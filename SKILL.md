@@ -1,6 +1,6 @@
 ---
 name: obsidian-to-wechat
-description: 将 Obsidian 笔记转化为微信公众号文章。输入笔记标题，通过 Obsidian Skill / CLI 定位笔记，生成微信排版预览，并创建公众号草稿。触发词：发布笔记、发公众号、公众号草稿、preview、draft、发布到公众号。
+description: 从“主题和原始素材”开始，与用户共同完成微信公众号文章的完整工作流：在 Obsidian 的“微信公众号”目录下创建英文文章目录，协作写作 `article.md`，讨论并生成插图和 `cover.png`，再生成预览并创建微信公众号草稿。触发词：写公众号、公众号文章、微信公众号、draft、preview、md2wechat、发布到公众号。
 agent_created: true
 ---
 
@@ -8,91 +8,304 @@ agent_created: true
 
 ## 概述
 
-输入一篇 Obsidian 笔记的标题，自动完成：找到笔记 → 生成微信排版预览 → 创建公众号草稿。
+这个 skill 覆盖整条文章生产链，包括主题整理、文章协作写作、正文插图与封面图生成、Markdown 转公众号 HTML 预览、创建微信公众号草稿，以及在用户明确确认后发布：
 
-## 环境
+1. 用户给出主题和原始内容；
+2. 在 Obsidian vault 的 `微信公众号/` 下创建英文目录；
+3. 与用户协作完成文章，保存为 `article.md`；
+4. 讨论插图数量、位置、内容和风格；
+5. 生成正文插图；
+6. 生成封面图 `cover.png`，并写入 front matter；
+7. 生成微信预览并创建公众号草稿。
 
-- Python: 系统 `python3`，在 `scripts/venv` 下创建虚拟环境
-- 依赖安装: `scripts/venv/bin/pip install -r scripts/requirements.txt`
-- 首次使用需创建 venv: `python3 -m venv scripts/venv`
-- 公众号配置: `scripts/config.json`（含 `app_id`、`app_secret`、`default_author`）
-- Obsidian CLI: `obsidian`（已安装于 `/usr/local/bin/obsidian`）
+## 何时使用
+
+当用户表达以下意图时使用本 skill：
+
+- “我要写一篇公众号文章”
+- “把这个主题整理成公众号文章”
+- “先写，再做配图，再出 draft”
+- “把 Obsidian 里的文章发到公众号”
+
+当用户的目标是处理一个现有 `.md` 文件时，也使用这个 skill；此时可按需跳过前面的写作与配图步骤，直接进入预览、draft 或发布流程。
+
+## 目录约定
+
+- Obsidian vault 根路径通过 `obsidian vault path` 获取
+- 公众号文章根目录固定为：`<VAULT>/微信公众号`
+- 每篇文章单独一个目录，目录名使用英文 kebab-case，来自文章主题
+- 文章主文件固定为：`article.md`
+- 封面图固定为：`cover.png`
+- 正文插图与 `article.md` 平级存放
+
+示例：
+
+```text
+微信公众号/
+  agent-security/
+    article.md
+    cover.png
+    overview.png
+    agent-auth-flow.png
+```
 
 ## 工作流
 
-### 第一步：找到笔记
+### 第一步：接收主题与原始素材
 
-用 Obsidian CLI 搜索笔记文件名：
+用户可能给你：
 
-```bash
-obsidian search query="笔记标题"
-```
+- 一个主题
+- 一批原始观点、要点、链接、截图、草稿段落
+- 或一篇已经写了一半的 Markdown
 
-返回匹配的 `.md` 文件名（相对路径）。同时获取 vault 根路径：
+先明确文章目标和受众，然后进入目录创建。不要先急着生成 draft。
 
-```bash
-obsidian vault path
-```
+### 第二步：创建文章目录
 
-拼接得到完整路径：`VAULT_PATH + "/" + 文件名`。
+在 `微信公众号/` 下新建一个英文目录名：
 
-如果有多条匹配结果，用第一条最相关的。
+- 目录名来自主题，使用简洁英文短语
+- 转成小写 kebab-case
+- 不要带日期，除非用户明确要求
+- 不要过长，优先 2 到 5 个单词
 
-### 第二步：生成预览
+例如：
 
-```bash
-python3 scripts/md2wechat.py preview 笔记完整路径 -o /tmp/preview.html
-```
+- `Agent 安全` -> `agent-security`
+- `Vercel 收购 Better Auth` -> `vercel-better-auth-agent-security`
 
-不需要 API 凭证。输出为独立 HTML，模拟微信手机端阅读宽度。
-用 `present_files` 把预览 HTML 展示给用户确认。
+如果目录已存在：
 
-### 第三步：创建草稿（用户确认预览后执行）
+- 优先复用已有目录
+- 除非用户明确要求另起新目录
 
-```bash
-python3 scripts/md2wechat.py draft 笔记完整路径 --config scripts/config.json
-```
+### 第三步：协作写作 `article.md`
 
-上传所有图片到微信素材库、处理封面图、创建草稿。
-可选参数：`--cover 封面图路径`、`--author "作者名"`。
+在目录下创建或更新 `article.md`。写作时遵守：
 
-### 第四步：发布（需用户明确确认）
+- 与用户边讨论边写，不要一次性闭门写完
+- 先确定结构，再逐段成稿
+- 默认产出适合微信公众号阅读的 Markdown
+- 如果用户已有原稿，直接在原稿基础上修改
 
-```bash
-python3 scripts/md2wechat.py publish 笔记完整路径 --config scripts/config.json
-```
-
-创建草稿并立即提交发布。发布前必须让用户确认。
-
-## Front Matter
-
-笔记中的 YAML front matter 会被读取：
+推荐 front matter：
 
 ```yaml
 ---
 title: 文章标题
 author: 作者
-cover: 封面图.jpg
+cover: cover.png
+date: YYYY-MM-DD
+type: analysis-article
+tags:
+  - AI
+digest: 摘要
+---
+```
+
+要求：
+
+- `cover: cover.png` 必须存在
+- 标题最终最好控制在微信公众号兼容范围内，优先 `<= 64 bytes`
+- 如果摘要缺失，可后补
+
+### 第四步：讨论配图方案
+
+在文章基本成型后，和用户讨论：
+
+- 要不要插图
+- 需要几张
+- 每张图放在哪里
+- 每张图表达什么
+- 风格是架构图、简笔画、卡通、信息图还是更偏 editorial
+
+默认建议：
+
+- `1` 张封面图
+- `2-4` 张正文图
+
+不要先生成大量图片。先让配图方案与文章结构对齐，再按需生成。
+
+### 第五步：生成正文插图
+
+根据讨论结果生成图片，并存到文章目录下。
+
+要求：
+
+- 文件名语义化，例如 `overview.png`、`flow.png`、`constraints.png`
+- 图片与 `article.md` 平级
+- 生成后按 Obsidian 语法插入，例如：
+
+```md
+![[overview.png]]
+```
+
+插图位置应服务于阅读节奏，而不是机械平均分布。
+
+### 第六步：生成封面图
+
+封面图单独生成，文件名必须为：
+
+```text
+cover.png
+```
+
+要求：
+
+- 与 `article.md` 平级
+- 风格与文章调性一致
+- front matter 中必须包含：
+
+```yaml
+cover: cover.png
+```
+
+如果用户对风格不满意，允许生成多个候选版本，再把选中的版本复制为 `cover.png`。
+
+### 第七步：生成预览
+
+先生成本地预览：
+
+```bash
+python3 scripts/md2wechat.py preview 笔记完整路径 -o /tmp/preview.html
+```
+
+优先使用 skill 自带虚拟环境：
+
+```bash
+scripts/venv/bin/python scripts/md2wechat.py preview ...
+```
+
+输出为独立 HTML，模拟微信手机端阅读宽度。用户要看版式时，把预览路径告诉用户。
+
+### 第八步：创建公众号草稿
+
+确认文章和图片都就绪后，创建 draft：
+
+```bash
+scripts/venv/bin/python scripts/md2wechat.py draft 笔记完整路径 --config scripts/config.json
+```
+
+如需显式指定封面，可追加：
+
+```bash
+--cover 封面图路径
+```
+
+成功后告知用户：
+
+- 草稿已创建
+- 对应 `media_id`
+- 去公众号后台草稿箱检查
+
+### 第九步：发布
+
+只有在用户明确要求发布时才执行：
+
+```bash
+scripts/venv/bin/python scripts/md2wechat.py publish 笔记完整路径 --config scripts/config.json
+```
+
+没有用户明确确认，不要直接发布。
+
+## Obsidian CLI
+
+查 vault：
+
+```bash
+obsidian vault path
+```
+
+搜索已有文章：
+
+```bash
+obsidian search query="主题或标题"
+```
+
+当用户只给主题、不知道文件位置时，用以上命令定位或确认是否已有文章目录。
+
+## 预览与草稿命令
+
+推荐使用 skill 自带 venv，避免系统 Python 缺依赖：
+
+```bash
+scripts/venv/bin/python scripts/md2wechat.py preview <article.md绝对路径> -o /tmp/preview.html
+scripts/venv/bin/python scripts/md2wechat.py draft <article.md绝对路径> --config scripts/config.json
+scripts/venv/bin/python scripts/md2wechat.py publish <article.md绝对路径> --config scripts/config.json
+```
+
+## 图像工作约定
+
+- 正文图先讨论再生成
+- 封面图与正文图分开思考，不要直接复用
+- 文件命名稳定，便于反复迭代
+- 当用户要求改风格时，生成新候选图并保留旧图，直到用户确认替换
+
+## Front Matter 处理
+
+YAML front matter 会被脚本读取：
+
+```yaml
+---
+title: 文章标题
+author: 作者
+cover: cover.png
 digest: 自定义摘要
 content_source_url: https://example.com
 need_open_comment: 1
 ---
 ```
 
-- `title`: 覆盖自动提取的标题
-- `author`: 覆盖 `config.json` 中的 `default_author`
-- `cover`: 封面图（相对于笔记目录的路径或绝对路径）
-- `digest`: 自定义摘要（不填则自动从前文截取）
+说明：
+
+- `title`: 发布标题，建议尽量短
+- `author`: 覆盖 `config.json` 中默认作者
+- `cover`: 封面图路径，优先写相对路径 `cover.png`
+- `digest`: 自定义摘要；不填则自动截取前文
 
 ## Obsidian 语法处理
 
-- `![[图片.png]]` 嵌入语法会自动转为标准 Markdown 图片
+- `![[图片.png]]` 会自动转为标准图片
 - 本地图片相对于笔记所在目录解析
-- `[[内部链接]]` 会以纯文本形式出现，发布前需手动处理
+- `[[内部链接]]` 会以纯文本形式出现，发布前需手动检查是否需要改写
 
-## 限制
+## 常见问题
 
-- 标题 ≤ 64 字节（UTF-8）
-- 摘要 ≤ 64 字节（UTF-8）
-- 内容图片自动压缩到 1 MB 以内
-- 封面图自动压缩到 10 MB 以内
+### 标题过长
+
+微信公众号接口通常对标题字节数敏感。若脚本提示超过限制：
+
+- 优先缩短标题
+- 再重新生成 draft
+
+### 白名单 IP
+
+如果创建 draft 时报：
+
+```text
+invalid ip ... not in whitelist
+```
+
+说明当前出口 IP 不在公众号后台白名单，需要用户先处理，再重试。
+
+### 封面未生效
+
+如果脚本提示未指定封面并退回使用正文首图：
+
+- 检查 front matter 是否有 `cover: cover.png`
+- 检查 `cover.png` 是否与 `article.md` 平级
+- 必要时重新生成 draft
+
+## 默认行为
+
+除非用户明确要求跳过，否则按以下顺序执行：
+
+1. 创建文章目录
+2. 写 `article.md`
+3. 讨论并生成图片
+4. 补全 front matter
+5. 生成预览
+6. 创建 draft
+
+当用户明确要求“生成 draft”时，可直接进入草稿流程，不必执行前面的写作和配图步骤。
